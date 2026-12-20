@@ -29,11 +29,22 @@ export default {
         }
       }
 
+      let savedWebhookUrl = "";
+      const hasWebhook = Boolean(config?.encryptedWebhook || config?.webhookUrl);
+      if (hasWebhook) {
+        try {
+          savedWebhookUrl = await getSavedWebhookUrl(config, env.ENCRYPTION_KEY);
+        } catch {
+          // Ignore if ENCRYPTION_KEY changed
+        }
+      }
+
       return Response.json({
         orders: orders || [],
         hasCredentials: Boolean(config?.encryptedCreds),
         savedUsername,
-        webhookUrl: config?.webhookUrl || "",
+        hasWebhook,
+        maskedWebhookUrl: maskWebhookUrl(savedWebhookUrl),
         menu: normalizeMenu(menu),
       });
     }
@@ -50,8 +61,19 @@ export default {
             env.ENCRYPTION_KEY
           );
         }
-        if (typeof body.webhookUrl === "string") {
-          existing.webhookUrl = body.webhookUrl.trim();
+        if (body.clearWebhook === true) {
+          delete existing.encryptedWebhook;
+          delete existing.webhookUrl;
+        } else if (typeof body.webhookUrl === "string" && body.webhookUrl.trim()) {
+          const trimmedUrl = body.webhookUrl.trim();
+          if (!/^https?:\/\//i.test(trimmedUrl)) {
+            return Response.json(
+              { ok: false, error: "Webhook URL must start with https:// or http://" },
+              { status: 400 }
+            );
+          }
+          existing.encryptedWebhook = await encryptJson({ url: trimmedUrl }, env.ENCRYPTION_KEY);
+          delete existing.webhookUrl;
         }
 
         await env.ORDERS_KV.put("site_config", JSON.stringify(existing));
@@ -553,9 +575,33 @@ async function getDecryptedCreds(env) {
   return decryptJson(config.encryptedCreds, env.ENCRYPTION_KEY);
 }
 
+async function getSavedWebhookUrl(config, secret) {
+  if (config?.encryptedWebhook) {
+    const decoded = await decryptJson(config.encryptedWebhook, secret);
+    return decoded?.url || "";
+  }
+  return config?.webhookUrl || "";
+}
+
+function maskWebhookUrl(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    const rest = `${u.pathname}${u.search}`;
+    if (rest === "/" || !rest) return u.origin;
+    const tail = rest.length >= 8 ? rest.slice(-4) : "";
+    return tail ? `${u.origin}/•••/••••${tail}` : `${u.origin}/•••`;
+  } catch {
+    return rawUrl.length >= 8 ? `••••${rawUrl.slice(-4)}` : "••••";
+  }
+}
+
 async function notify(env, message, overrideUrl = "", throwOnError = false) {
   const config = await env.ORDERS_KV.get("site_config", { type: "json" });
-  const url = overrideUrl || config?.webhookUrl;
+  let url = overrideUrl;
+  if (!url && (config?.encryptedWebhook || config?.webhookUrl)) {
+    url = await getSavedWebhookUrl(config, env.ENCRYPTION_KEY);
+  }
   if (!url) {
     if (throwOnError) throw new Error("No webhook URL entered or saved.");
     return;
@@ -763,8 +809,12 @@ function renderUI() {
     <input type="text" id="siteUser" autocomplete="username" />
     <label>tambeurservice.be Password</label>
     <input type="password" id="sitePass" autocomplete="current-password" placeholder="Leave blank to keep existing" />
-    <label>Microsoft Teams / Discord / Slack Webhook URL (Optional)</label>
-    <input type="url" id="webhookUrl" placeholder="https://prod-xx.westeurope.logic.azure.com:443/workflows/..." />
+    <div class="row" style="margin-top:10px;">
+      <label style="margin-top:0;">Microsoft Teams / Discord / Slack Webhook URL (Optional)</label>
+      <button type="button" id="clearWebhookBtn" class="secondary sm hidden" onclick="clearWebhook()">Clear</button>
+    </div>
+    <p id="webhookStatus" class="muted"></p>
+    <input type="url" id="webhookUrl" autocomplete="off" placeholder="https://prod-xx.westeurope.logic.azure.com:443/workflows/..." />
     <div class="grid2">
       <button class="secondary" onclick="saveSettings()">Save Settings</button>
       <button type="button" class="secondary" onclick="testWebhook()">🔔 Test Webhook</button>
@@ -813,7 +863,22 @@ function renderUI() {
       if (data.savedUsername) {
         document.getElementById("siteUser").value = data.savedUsername;
       }
-      document.getElementById("webhookUrl").value = data.webhookUrl || "";
+
+      const webhookInput = document.getElementById("webhookUrl");
+      const webhookStatus = document.getElementById("webhookStatus");
+      const clearBtn = document.getElementById("clearWebhookBtn");
+      if (data.hasWebhook) {
+        webhookStatus.textContent = data.maskedWebhookUrl
+          ? \`✅ Webhook saved: \${data.maskedWebhookUrl}\`
+          : "✅ Webhook saved";
+        webhookInput.placeholder = "Leave blank to keep existing";
+        clearBtn.classList.remove("hidden");
+      } else {
+        webhookStatus.textContent = "No webhook configured.";
+        webhookInput.placeholder = "https://prod-xx.westeurope.logic.azure.com:443/workflows/...";
+        clearBtn.classList.add("hidden");
+      }
+      webhookInput.value = "";
 
       if (!document.getElementById("scheduleDate").value) {
         const defDate = defaultNextWeekday();
@@ -1009,7 +1074,23 @@ function renderUI() {
         return alert("❌ Failed to save settings: " + (data.error || \`HTTP \${res.status}\`));
       }
       document.getElementById("sitePass").value = "";
+      document.getElementById("webhookUrl").value = "";
       alert("✅ Settings saved!");
+      loadState();
+    }
+
+    async function clearWebhook() {
+      if (!confirm("Remove the saved webhook URL?")) return;
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clearWebhook: true }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (!res.ok || !data.ok) {
+        return alert("❌ Failed to clear webhook: " + (data.error || \`HTTP \${res.status}\`));
+      }
+      document.getElementById("webhookUrl").value = "";
       loadState();
     }
 
@@ -1021,11 +1102,11 @@ function renderUI() {
           webhookUrl: document.getElementById("webhookUrl").value,
         }),
       });
-      const data = await res.json();
-      if (data.ok) {
+      const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (res.ok && data.ok) {
         alert("✅ Test message sent! Check your Teams / Discord / Slack.");
       } else {
-        alert("❌ Webhook test failed: " + data.error);
+        alert("❌ Webhook test failed: " + (data.error || \`HTTP \${res.status}\`));
       }
     }
 
