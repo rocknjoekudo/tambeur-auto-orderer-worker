@@ -34,7 +34,7 @@ export default {
         hasCredentials: Boolean(config?.encryptedCreds),
         savedUsername,
         webhookUrl: config?.webhookUrl || "",
-        menu: menu || { items: [], categories: [], updatedAt: null },
+        menu: normalizeMenu(menu),
       });
     }
 
@@ -193,6 +193,80 @@ const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const NOT_LOGGED_IN_MARKER = "om deze pagina te bezoeken moet je aangemeld zijn";
 
+const HTML_ENTITIES = {
+  euro: "€",
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  eacute: "é", Eacute: "É",
+  egrave: "è", Egrave: "È",
+  euml: "ë", Euml: "Ë",
+  ecirc: "ê", Ecirc: "Ê",
+  aacute: "á", Aacute: "Á",
+  agrave: "à", Agrave: "À",
+  auml: "ä", Auml: "Ä",
+  acirc: "â", Acirc: "Â",
+  iacute: "í", Iacute: "Í",
+  igrave: "ì", Igrave: "Ì",
+  iuml: "ï", Iuml: "Ï",
+  icirc: "î", Icirc: "Î",
+  oacute: "ó", Oacute: "Ó",
+  ograve: "ò", Ograve: "Ò",
+  ouml: "ö", Ouml: "Ö",
+  ocirc: "ô", Ocirc: "Ô",
+  uacute: "ú", Uacute: "Ú",
+  ugrave: "ù", Ugrave: "Ù",
+  uuml: "ü", Uuml: "Ü",
+  ucirc: "û", Ucirc: "Û",
+  ccedil: "ç", Ccedil: "Ç",
+  ntilde: "ñ", Ntilde: "Ñ",
+  deg: "°",
+  ndash: "–",
+  mdash: "—",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  hellip: "…",
+};
+
+function decodeHtmlEntities(str) {
+  return String(str ?? "").replace(
+    /&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi,
+    (match, hex, dec, named) => {
+      if (hex) {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+      }
+      if (dec) {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+      }
+      return HTML_ENTITIES[named] ?? HTML_ENTITIES[named.toLowerCase()] ?? match;
+    }
+  );
+}
+
+function cleanHtmlText(str) {
+  return decodeHtmlEntities(str).replace(/\s+/g, " ").trim();
+}
+
+function normalizeMenu(menu) {
+  if (!menu) return { items: [], categories: [], updatedAt: null };
+  const items = (menu.items || []).map((i) => ({
+    ...i,
+    name: cleanHtmlText(i.name),
+    ingredients: cleanHtmlText(i.ingredients),
+    price: cleanHtmlText(i.price),
+    category: cleanHtmlText(i.category),
+  }));
+  const categories = [...new Set((menu.categories || []).map((c) => cleanHtmlText(c)).filter(Boolean))];
+  return { ...menu, items, categories };
+}
+
 async function loginAndGetCookies(creds) {
   const cookies = new Map();
   const saveCookies = (res) => {
@@ -317,10 +391,10 @@ async function fetchLiveMenu(creds) {
   const cleaned = items
     .map((s) => ({
       id: s.id.trim(),
-      name: s.name.replace(/\s+/g, " ").trim(),
-      ingredients: s.ingredients.replace(/\s+/g, " ").trim(),
-      price: s.price.replace(/\s+/g, " ").trim(),
-      category: s.category,
+      name: cleanHtmlText(s.name),
+      ingredients: cleanHtmlText(s.ingredients),
+      price: cleanHtmlText(s.price),
+      category: cleanHtmlText(s.category),
       type: s.type,
     }))
     .filter((s) => s.id && s.name);
