@@ -1,0 +1,80 @@
+# 🥪 Tambeur Auto Orderer
+
+Schedule fresh sandwich orders on `tambeurservice.be` at your chosen time on weekdays—hosted 100% on Cloudflare's free tier.
+
+## Features
+- **Live Menu Sync:** Fetches all categories and products directly from `tambeurservice.be`.
+- **Multi-Section Ordering:** Supports Broodjes (bread & club options), Burgers (sauce), Meetingschotels (date/time/persons), and all other sections (Triangles, Sandwino's, Wraps, Schotels, Desserts).
+- **Scheduled Orders & Revoke:** Queue orders for specific dates/times (Brussels time, before the 11:25 cutoff) and revoke any pending order before it triggers.
+- **Encrypted Credentials:** Your `tambeurservice.be` login is encrypted with AES-GCM before being stored in Cloudflare KV.
+- **Microsoft Teams / Discord / Slack Alerts:** Sends a confirmation or error notification when an order runs, with a built-in **Test Webhook** button.
+
+---
+
+## Option 1: One-Click Deploy (Recommended)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/rocknjoekudo/tambeur-auto-orderer-worker)
+
+Clicking the button automatically:
+1. Clones the repo into your GitHub account.
+2. Provisions the `ORDERS_KV` namespace.
+3. Configures the weekday Cron Trigger (`*/5 6-11 * * 1-5`).
+4. Deploys the Worker.
+
+After deployment, add one secret in **Workers & Pages → your Worker → Settings → Variables and Secrets**:
+- `ENCRYPTION_KEY` (Type: **Secret**) — any long random passphrase.
+
+---
+
+## Option 2: CLI Deploy (Wrangler)
+
+```bash
+npm install
+npx wrangler login
+
+# 1. Deploy Worker + Cron Trigger (Wrangler v4 automatically provisions ORDERS_KV)
+npm run deploy
+
+# 2. Set your encryption master key
+npx wrangler secret put ENCRYPTION_KEY
+```
+
+### Local Development
+
+```bash
+cp .dev.vars.example .dev.vars
+# Edit .dev.vars and set a strong ENCRYPTION_KEY
+npm run dev
+```
+
+---
+
+## Lock Down Access (Cloudflare Zero Trust / ZTNA)
+
+Because your Worker URL is public, restrict it to your own Microsoft/Google email using Cloudflare Access (free for up to 50 users).
+
+### Automated via API Script
+Create a Cloudflare API Token with **Account → Access: Apps and Policies → Edit** permission, then run:
+
+```bash
+CF_ACCOUNT_ID=your_account_id \
+CF_API_TOKEN=your_api_token \
+WORKER_DOMAIN=tambeur-auto-orderer.yourname.workers.dev \
+ALLOWED_EMAIL=you@company.com \
+npm run setup-access
+```
+
+*(You can pass multiple comma-separated emails in `ALLOWED_EMAIL`. Cloudflare Access is deny-by-default, so no separate deny rule is needed.)*
+
+### Manual via Dashboard
+1. Go to **Zero Trust → Access controls → Applications → Add an application → Self-hosted**.
+2. Set the hostname to your `*.workers.dev` URL.
+3. Create an **Allow** policy with **Emails** matching your email address.
+
+---
+
+## First-Time Usage
+1. Open your Worker URL.
+2. Under **Credentials & Alerts**, enter your `tambeurservice.be` username/password (and optional Microsoft Teams Workflow webhook URL) and click **Save Settings**.
+3. Click **🔔 Test Webhook** to verify alerts.
+4. Click **↻ Refresh Live Menu** to load the live menu, build your order, and schedule it.

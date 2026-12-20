@@ -1,0 +1,964 @@
+export default {
+  // =========================================================================
+  // 1. HTTP HANDLER (Web UI + JSON API)
+  // =========================================================================
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/") {
+      return new Response(renderUI(), {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    // Get full dashboard state
+    if (request.method === "GET" && url.pathname === "/api/state") {
+      const [orders, config, menu] = await Promise.all([
+        env.ORDERS_KV.get("scheduled_orders", { type: "json" }),
+        env.ORDERS_KV.get("site_config", { type: "json" }),
+        env.ORDERS_KV.get("cached_menu", { type: "json" }),
+      ]);
+
+      let savedUsername = "";
+      if (config?.encryptedCreds) {
+        try {
+          const creds = await decryptJson(config.encryptedCreds, env.ENCRYPTION_KEY);
+          savedUsername = creds.username || "";
+        } catch {
+          // Ignore if ENCRYPTION_KEY changed
+        }
+      }
+
+      return Response.json({
+        orders: orders || [],
+        hasCredentials: Boolean(config?.encryptedCreds),
+        savedUsername,
+        webhookUrl: config?.webhookUrl || "",
+        menu: menu || { items: [], categories: [], updatedAt: null },
+      });
+    }
+
+    // Save encrypted credentials & webhook URL
+    if (request.method === "POST" && url.pathname === "/api/settings") {
+      try {
+        const body = await request.json();
+        const existing = (await env.ORDERS_KV.get("site_config", { type: "json" })) || {};
+
+        if (body.username && body.password) {
+          existing.encryptedCreds = await encryptJson(
+            { username: body.username.trim(), password: body.password },
+            env.ENCRYPTION_KEY
+          );
+        }
+        if (typeof body.webhookUrl === "string") {
+          existing.webhookUrl = body.webhookUrl.trim();
+        }
+
+        await env.ORDERS_KV.put("site_config", JSON.stringify(existing));
+        return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    // Test webhook (uses typed URL or falls back to saved URL)
+    if (request.method === "POST" && url.pathname === "/api/webhook/test") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        await notify(
+          env,
+          "🔔 Test message from Tambeur Auto Orderer — your webhook is working!",
+          body.webhookUrl?.trim(),
+          true
+        );
+        return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 400 });
+      }
+    }
+
+    // Scrape live menu from tambeurservice.be
+    if (request.method === "POST" && url.pathname === "/api/menu/refresh") {
+      try {
+        const creds = await getDecryptedCreds(env);
+        const menu = await fetchLiveMenu(creds);
+        await env.ORDERS_KV.put("cached_menu", JSON.stringify(menu));
+        return Response.json({ ok: true, menu });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
+    // Add a new scheduled order (supports multiple items across sections)
+    if (request.method === "POST" && url.pathname === "/api/orders") {
+      try {
+        const body = await request.json();
+        if (!Array.isArray(body.items) || body.items.length === 0) {
+          return Response.json({ ok: false, error: "Order must contain at least one item." }, { status: 400 });
+        }
+
+        const orders = (await env.ORDERS_KV.get("scheduled_orders", { type: "json" })) || [];
+        const newOrder = {
+          id: crypto.randomUUID(),
+          targetDate: body.targetDate, // YYYY-MM-DD in Europe/Brussels
+          targetTime: body.targetTime || "10:45", // HH:MM in Europe/Brussels
+          items: body.items,
+          status: "pending",
+          createdAt: new Date().toISOString(),
+          resultMessage: "",
+        };
+
+        orders.push(newOrder);
+        orders.sort((a, b) => `${a.targetDate} ${a.targetTime}`.localeCompare(`${b.targetDate} ${b.targetTime}`));
+        await env.ORDERS_KV.put("scheduled_orders", JSON.stringify(orders));
+        return Response.json({ ok: true, order: newOrder });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 400 });
+      }
+    }
+
+    // Revoke a pending order (or delete a completed/failed history entry)
+    if (request.method === "DELETE" && url.pathname.startsWith("/api/orders/")) {
+      const id = url.pathname.split("/").pop();
+      const orders = (await env.ORDERS_KV.get("scheduled_orders", { type: "json" })) || [];
+      const filtered = orders.filter((o) => o.id !== id);
+      await env.ORDERS_KV.put("scheduled_orders", JSON.stringify(filtered));
+      return Response.json({ ok: true });
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+
+  // =========================================================================
+  // 2. CRON TRIGGER (Schedule: */5 6-11 * * 1-5)
+  // =========================================================================
+  async scheduled(event, env, ctx) {
+    const orders = (await env.ORDERS_KV.get("scheduled_orders", { type: "json" })) || [];
+    if (!orders.length) return;
+
+    const now = new Date();
+    const todayBrussels = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Brussels",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(now); // YYYY-MM-DD
+
+    const timeBrussels = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Brussels",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(now); // HH:MM
+
+    let changed = false;
+    let creds = null;
+
+    for (const order of orders) {
+      if (order.status !== "pending") continue;
+      if (order.targetDate !== todayBrussels) continue;
+      if (timeBrussels < order.targetTime) continue;
+
+      changed = true;
+      try {
+        if (!creds) creds = await getDecryptedCreds(env);
+        await placeOrder(order, creds);
+        order.status = "completed";
+        order.triggeredAt = new Date().toISOString();
+        const summary = order.items.map((i) => `${i.qty || 1}x ${i.name}`).join(", ");
+        order.resultMessage = `✅ Ordered (${summary}) at ${timeBrussels} Brussels time.`;
+        await notify(env, order.resultMessage);
+      } catch (err) {
+        order.status = "failed";
+        order.triggeredAt = new Date().toISOString();
+        order.resultMessage = `❌ Failed at ${timeBrussels}: ${err.message}`;
+        await notify(env, order.resultMessage);
+      }
+    }
+
+    if (changed) {
+      // Keep pending orders + last 15 completed/failed orders
+      const pending = orders.filter((o) => o.status === "pending");
+      const history = orders.filter((o) => o.status !== "pending").slice(-15);
+      await env.ORDERS_KV.put("scheduled_orders", JSON.stringify([...pending, ...history]));
+    }
+  },
+};
+
+// ===========================================================================
+// 3. TAMBEURSERVICE.BE AUTOMATION
+// ===========================================================================
+const BASE_URL = "https://www.tambeurservice.be";
+
+async function loginAndGetCookies(creds) {
+  const cookies = new Map();
+  const saveCookies = (res) => {
+    const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+    for (const c of setCookies) {
+      const [pair] = c.split(";");
+      const idx = pair.indexOf("=");
+      if (idx > 0) cookies.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+    }
+  };
+
+  const initRes = await fetch(`${BASE_URL}/index.php`, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+  });
+  saveCookies(initRes);
+
+  const cookieStr = () =>
+    Array.from(cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+
+  const loginRes = await fetch(`${BASE_URL}/index.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": "Mozilla/5.0",
+      ...(cookies.size ? { Cookie: cookieStr() } : {}),
+    },
+    body: new URLSearchParams({
+      gebruikersnaam: creds.username,
+      wachtwoord: creds.password,
+      aanmelden: "Go",
+    }),
+    redirect: "manual",
+  });
+  saveCookies(loginRes);
+
+  if (loginRes.status >= 400) {
+    throw new Error(`Login request failed (HTTP ${loginRes.status}).`);
+  }
+
+  const location = loginRes.headers.get("location") || "";
+  if (loginRes.status >= 300 && loginRes.status < 400) {
+    if (location.toLowerCase().includes("index.php")) {
+      throw new Error("Login failed — check your tambeurservice.be username and password.");
+    }
+  } else {
+    const loginHtml = await loginRes.text();
+    if (/name=["']wachtwoord["']/i.test(loginHtml)) {
+      throw new Error("Login failed — check your tambeurservice.be username and password.");
+    }
+  }
+
+  if (cookies.size === 0) {
+    throw new Error(`Login failed (HTTP ${loginRes.status}, no session cookie).`);
+  }
+  return cookieStr();
+}
+
+function getSectionType(category) {
+  const c = (category || "").toLowerCase();
+  if (c.includes("burger")) return "burger";
+  if (c.includes("meeting")) return "meeting";
+  if (c.includes("brood") || c.includes("nieuw")) return "broodje";
+  return "standard"; // Triangles, Sandwino's, Wraps, Warme/Koude schotels, Dessert
+}
+
+async function fetchLiveMenu(creds) {
+  const cookieHeader = await loginAndGetCookies(creds);
+  const res = await fetch(`${BASE_URL}/stap1.php`, {
+    headers: { Cookie: cookieHeader, "User-Agent": "Mozilla/5.0" },
+  });
+  if (!res.ok) throw new Error(`Could not fetch stap1.php (HTTP ${res.status})`);
+
+  const items = [];
+  let currentCategory = "Broodjes";
+  let currentItem = null;
+
+  const rewriter = new HTMLRewriter()
+    .on("form h2.mb-4", {
+      element() {
+        currentCategory = "";
+      },
+      text(t) {
+        currentCategory += t.text;
+      },
+    })
+    .on("div.product", {
+      element() {
+        const cat = currentCategory.replace(/\s+/g, " ").trim() || "Overige";
+        currentItem = {
+          id: "",
+          name: "",
+          ingredients: "",
+          price: "",
+          category: cat,
+          type: getSectionType(cat),
+        };
+        items.push(currentItem);
+      },
+    })
+    .on("div.product h3", {
+      text(t) {
+        if (currentItem) currentItem.name += t.text;
+      },
+    })
+    .on("div.product p.productHeight", {
+      text(t) {
+        if (currentItem) currentItem.ingredients += t.text;
+      },
+    })
+    .on("div.product .price-sale", {
+      text(t) {
+        if (currentItem) currentItem.price += t.text;
+      },
+    })
+    .on("div.product select", {
+      element(el) {
+        const name = el.getAttribute("name");
+        if (currentItem && name && name.endsWith("-aantal")) {
+          currentItem.id = name;
+        }
+      },
+    });
+
+  await rewriter.transform(res).text();
+
+  const cleaned = items
+    .map((s) => ({
+      id: s.id.trim(),
+      name: s.name.replace(/\s+/g, " ").trim(),
+      ingredients: s.ingredients.replace(/\s+/g, " ").trim(),
+      price: s.price.replace(/\s+/g, " ").trim(),
+      category: s.category,
+      type: s.type,
+    }))
+    .filter((s) => s.id && s.name);
+
+  if (cleaned.length === 0) {
+    throw new Error("Logged in, but no menu items were found. Check your credentials.");
+  }
+
+  const categories = [...new Set(cleaned.map((i) => i.category))];
+  return { items: cleaned, categories, updatedAt: new Date().toISOString() };
+}
+
+async function placeOrder(order, creds) {
+  const cookieHeader = await loginAndGetCookies(creds);
+
+  // 1. Aggregate total quantity per productId for stap1.php -> stap2.php
+  const stap1Body = new URLSearchParams();
+  const grouped = new Map(); // productId -> array of item option objects
+
+  for (const item of order.items) {
+    const qty = Math.max(1, parseInt(item.qty || 1, 10));
+    if (!grouped.has(item.productId)) grouped.set(item.productId, []);
+    if (item.type === "meeting") {
+      grouped.get(item.productId).push({ ...item, qty });
+    } else {
+      for (let i = 0; i < qty; i++) grouped.get(item.productId).push(item);
+    }
+  }
+
+  for (const [productId, list] of grouped.entries()) {
+    const totalQty = list[0].type === "meeting" ? list[0].qty : list.length;
+    stap1Body.set(productId, String(totalQty));
+  }
+  stap1Body.set("bestellen", "Naar stap 2");
+
+  const stap2Res = await fetch(`${BASE_URL}/stap2.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: cookieHeader,
+      "User-Agent": "Mozilla/5.0",
+    },
+    body: stap1Body,
+  });
+  if (!stap2Res.ok) throw new Error(`stap2.php failed (HTTP ${stap2Res.status})`);
+  if ((stap2Res.url || "").toLowerCase().includes("index.php")) {
+    throw new Error("Login session rejected before stap2.php — check your credentials.");
+  }
+
+  // 2. Collect all hidden fields from stap2.php
+  const stap3Body = new URLSearchParams();
+  const rewriter = new HTMLRewriter().on('form input[type="hidden"]', {
+    element(el) {
+      const name = el.getAttribute("name");
+      const val = el.getAttribute("value") ?? "";
+      if (name) stap3Body.set(name, val);
+    },
+  });
+  const stap2Html = await rewriter.transform(stap2Res).text();
+  if (/name=["']wachtwoord["']/i.test(stap2Html)) {
+    throw new Error("Login session expired or rejected at stap2.php.");
+  }
+  if (!stap2Html.toLowerCase().includes("stap3.php")) {
+    throw new Error("Order step 2 did not load (ordering cutoff may have passed or items unavailable).");
+  }
+
+  // 3. Populate section-specific options for each item
+  const cleanText = (str) =>
+    (str || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[&<>]/g, "");
+
+  for (const [productId, list] of grouped.entries()) {
+    const baseId = productId.replace(/-aantal$/, "");
+
+    if (list[0].type === "meeting") {
+      const m = list[0];
+      const [yyyy = "", mm = "", dd = ""] = (m.meetingDate || order.targetDate || "").split("-");
+      const [hh = "", min = ""] = (m.meetingTime || "12:00").split(":");
+      stap3Body.set(`${baseId}-extra`, cleanText(m.extra));
+      stap3Body.set(`${baseId}-dag`, dd);
+      stap3Body.set(`${baseId}-maand`, mm);
+      stap3Body.set(`${baseId}-jaar`, yyyy);
+      stap3Body.set(`${baseId}-uur`, hh);
+      stap3Body.set(`${baseId}-min`, min);
+      stap3Body.set(`${baseId}-referentienr`, cleanText(m.reference));
+      continue;
+    }
+
+    list.forEach((item, idx) => {
+      if (item.type === "broodje") {
+        stap3Body.set(`${baseId}-soortbrood${idx}`, item.bread || "wit");
+        stap3Body.set(`${baseId}-club${idx}`, item.club || "nee");
+      } else if (item.type === "burger") {
+        stap3Body.set(`${baseId}-saus${idx}`, cleanText(item.saus));
+      }
+      stap3Body.set(`${baseId}-extra${idx}`, cleanText(item.extra));
+      stap3Body.set(`${baseId}-niet${idx}`, cleanText(item.niet));
+      stap3Body.set(`${baseId}-aan${idx}`, cleanText(item.reference));
+    });
+  }
+
+  stap3Body.set("bestellen", "Bestellen");
+
+  // 4. Submit stap2.php -> stap3.php
+  const stap3Res = await fetch(`${BASE_URL}/stap3.php`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: cookieHeader,
+      "User-Agent": "Mozilla/5.0",
+    },
+    body: stap3Body,
+  });
+  if (!stap3Res.ok) throw new Error(`stap3.php failed (HTTP ${stap3Res.status})`);
+  const stap3Url = (stap3Res.url || "").toLowerCase();
+  const stap3Html = await stap3Res.text();
+  if (stap3Url.includes("index.php") || /name=["']wachtwoord["']/i.test(stap3Html)) {
+    throw new Error("Order failed: redirected to login page at stap3.php.");
+  }
+  if (stap3Url.includes("stap1.php") || stap3Url.includes("stap2.php")) {
+    throw new Error("Order was not confirmed (redirected back to an earlier step; check ordering cutoff or required fields).");
+  }
+}
+
+// ===========================================================================
+// 4. ENCRYPTION (AES-GCM) & NOTIFICATIONS
+// ===========================================================================
+async function getCryptoKey(secret) {
+  if (!secret) throw new Error("ENCRYPTION_KEY secret is not set in Cloudflare Dashboard.");
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptJson(obj, secret) {
+  const key = await getCryptoKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new TextEncoder().encode(JSON.stringify(obj));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data);
+  return {
+    iv: btoa(String.fromCharCode(...iv)),
+    data: btoa(String.fromCharCode(...new Uint8Array(cipher))),
+  };
+}
+
+async function decryptJson(payload, secret) {
+  const key = await getCryptoKey(secret);
+  const iv = Uint8Array.from(atob(payload.iv), (c) => c.charCodeAt(0));
+  const data = Uint8Array.from(atob(payload.data), (c) => c.charCodeAt(0));
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function getDecryptedCreds(env) {
+  const config = await env.ORDERS_KV.get("site_config", { type: "json" });
+  if (!config?.encryptedCreds) throw new Error("Save your tambeurservice.be credentials in Settings first.");
+  return decryptJson(config.encryptedCreds, env.ENCRYPTION_KEY);
+}
+
+async function notify(env, message, overrideUrl = "", throwOnError = false) {
+  const config = await env.ORDERS_KV.get("site_config", { type: "json" });
+  const url = overrideUrl || config?.webhookUrl;
+  if (!url) {
+    if (throwOnError) throw new Error("No webhook URL entered or saved.");
+    return;
+  }
+
+  const isTeams = url.includes("logic.azure.com") || url.includes("powerplatform.com");
+
+  const payload = isTeams
+    ? {
+        type: "message",
+        attachments: [
+          {
+            contentType: "application/vnd.microsoft.card.adaptive",
+            content: {
+              $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+              type: "AdaptiveCard",
+              version: "1.4",
+              body: [
+                {
+                  type: "TextBlock",
+                  text: "🥪 Tambeur Auto Orderer",
+                  weight: "Bolder",
+                  size: "Medium",
+                },
+                {
+                  type: "TextBlock",
+                  text: message,
+                  wrap: true,
+                },
+              ],
+            },
+          },
+        ],
+      }
+    : { content: message, text: message }; // Discord / Slack
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok && throwOnError) {
+    throw new Error(`Webhook returned HTTP ${res.status}`);
+  }
+}
+
+// ===========================================================================
+// 5. INTERACTIVE WEB UI
+// ===========================================================================
+function renderUI() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tambeur Auto Orderer</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 620px; margin: 1.5rem auto; padding: 0 1rem; color: #1f2328; background: #f6f8fa; }
+    .card { border: 1px solid #d0d7de; border-radius: 10px; padding: 16px; margin-bottom: 16px; background: #fff; }
+    label { display: block; margin-top: 10px; font-weight: 600; font-size: 0.86rem; }
+    input, select, button { width: 100%; padding: 8px 10px; margin-top: 4px; box-sizing: border-box; border-radius: 6px; border: 1px solid #d0d7de; font-size: 0.92rem; }
+    button { cursor: pointer; background: #0969da; color: #fff; border: none; font-weight: 600; margin-top: 12px; }
+    button.secondary { background: #f6f8fa; color: #24292f; border: 1px solid #d0d7de; }
+    button.danger { background: #cf222e; }
+    button.sm { width: auto; margin: 0; padding: 5px 10px; font-size: 0.82rem; }
+    .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .muted { color: #656d76; font-size: 0.82rem; margin: 4px 0 0; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 0.75rem; font-weight: 600; }
+    .pill.pending { background: #fff8c5; color: #9a6700; }
+    .pill.completed { background: #dafbe1; color: #1a7f37; }
+    .pill.failed { background: #ffebe9; color: #cf222e; }
+    .item-row { border: 1px solid #eaeef2; border-radius: 8px; padding: 10px; margin-top: 8px; background: #fafbfc; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h2>🥪 Tambeur Auto Orderer</h2>
+
+  <!-- SCHEDULED ORDERS LIST -->
+  <div class="card">
+    <h3 style="margin-top:0;">📅 Scheduled Orders</h3>
+    <div id="ordersList" class="muted">Loading...</div>
+  </div>
+
+  <!-- BUILD NEW ORDER -->
+  <div class="card">
+    <div class="row">
+      <h3 style="margin:0;">➕ Build New Order</h3>
+      <button type="button" class="secondary sm" onclick="refreshMenu()">↻ Refresh Live Menu</button>
+    </div>
+    <p id="menuMeta" class="muted"></p>
+
+    <div class="grid2">
+      <div>
+        <label>Section</label>
+        <select id="categorySelect" onchange="filterMenu()"></select>
+      </div>
+      <div>
+        <label>Search</label>
+        <input type="text" id="searchInput" placeholder="Filter items..." oninput="filterMenu()" />
+      </div>
+    </div>
+
+    <label>Product</label>
+    <select id="productSelect" onchange="onProductChange()">
+      <option value="">Click "Refresh Live Menu" first...</option>
+    </select>
+    <p id="ingredientsText" class="muted"></p>
+
+    <!-- Dynamic Options: Broodjes -->
+    <div id="optBroodje" class="grid2 hidden">
+      <div>
+        <label>Bread</label>
+        <select id="breadSelect">
+          <option value="wit">Wit brood</option>
+          <option value="bruin">Bruin brood (+€0,40)</option>
+          <option value="wit XXL">Wit XXL (+€1,00)</option>
+          <option value="bruin XXL">Bruin XXL (+€1,40)</option>
+          <option value="falouche">Falouche (+€0,40)</option>
+          <option value="fitness">Fitness (+€0,60)</option>
+        </select>
+      </div>
+      <div>
+        <label>Club</label>
+        <select id="clubSelect">
+          <option value="nee">Geen club</option>
+          <option value="ja">Een club (+€1,00)</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Dynamic Options: Burgers -->
+    <div id="optBurger" class="hidden">
+      <label>Saus (max 20 chars)</label>
+      <input type="text" id="sausInput" list="saucesList" maxlength="20" placeholder="e.g. andalouse, mayonaise, tartaar" />
+      <datalist id="saucesList">
+        <option value="mayonaise"><option value="ketchup"><option value="curry ketchup">
+        <option value="andalouse"><option value="curry"><option value="cocktail"><option value="mosterd">
+      </datalist>
+    </div>
+
+    <!-- Dynamic Options: Meetingschotels -->
+    <div id="optMeeting" class="grid2 hidden">
+      <div>
+        <label>Meeting Date</label>
+        <input type="date" id="meetingDate" />
+      </div>
+      <div>
+        <label>Meeting Time</label>
+        <input type="time" id="meetingTime" value="12:00" />
+      </div>
+    </div>
+
+    <!-- Common Options -->
+    <div class="grid2">
+      <div>
+        <label id="qtyLabel">Quantity</label>
+        <input type="number" id="qtyInput" min="1" max="9" value="1" />
+      </div>
+      <div>
+        <label>Referentie / Bestemmeling</label>
+        <input type="text" id="refInput" placeholder="Optional name / ref" />
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div>
+        <label>Extra</label>
+        <input type="text" id="extraInput" placeholder="e.g. tomaat, saus" />
+      </div>
+      <div id="nietWrap">
+        <label>Niet (remove)</label>
+        <input type="text" id="nietInput" placeholder="e.g. geen ui" />
+      </div>
+    </div>
+
+    <button type="button" class="secondary" onclick="addToDraft()">+ Add Item to Draft Order</button>
+
+    <!-- Draft Cart -->
+    <div id="draftSection" class="hidden" style="margin-top:16px; border-top:1px solid #d0d7de; padding-top:12px;">
+      <strong>Draft Order Items:</strong>
+      <div id="draftList"></div>
+
+      <div class="grid2" style="margin-top:8px;">
+        <div>
+          <label>Trigger Date (Brussels)</label>
+          <input type="date" id="scheduleDate" />
+        </div>
+        <div>
+          <label>Trigger Time (cutoff 11:25)</label>
+          <input type="time" id="scheduleTime" value="10:45" max="11:20" />
+        </div>
+      </div>
+      <button onclick="submitScheduledOrder()">✅ Schedule This Order</button>
+    </div>
+  </div>
+
+  <!-- SETTINGS -->
+  <div class="card">
+    <h3 style="margin-top:0;">⚙️ Credentials &amp; Alerts</h3>
+    <p id="credStatus" class="muted"></p>
+    <label>tambeurservice.be Username</label>
+    <input type="text" id="siteUser" autocomplete="username" />
+    <label>tambeurservice.be Password</label>
+    <input type="password" id="sitePass" autocomplete="current-password" placeholder="Leave blank to keep existing" />
+    <label>Microsoft Teams / Discord / Slack Webhook URL (Optional)</label>
+    <input type="url" id="webhookUrl" placeholder="https://prod-xx.westeurope.logic.azure.com:443/workflows/..." />
+    <div class="grid2">
+      <button class="secondary" onclick="saveSettings()">Save Settings</button>
+      <button type="button" class="secondary" onclick="testWebhook()">🔔 Test Webhook</button>
+    </div>
+  </div>
+
+  <script>
+    let allItems = [];
+    let draftItems = [];
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function defaultNextWeekday() {
+      const d = new Date();
+      if (d.getDay() === 6) d.setDate(d.getDate() + 2);
+      else if (d.getDay() === 0) d.setDate(d.getDate() + 1);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return \`\${y}-\${m}-\${day}\`;
+    }
+
+    async function loadState() {
+      const res = await fetch("/api/state");
+      const data = await res.json();
+
+      renderOrders(data.orders || []);
+
+      if (data.menu?.items?.length) {
+        allItems = data.menu.items;
+        populateCategories(data.menu.categories || []);
+        document.getElementById("menuMeta").textContent =
+          \`\${allItems.length} items loaded (\${new Date(data.menu.updatedAt).toLocaleString()})\`;
+      }
+
+      document.getElementById("credStatus").textContent = data.hasCredentials
+        ? \`✅ Encrypted credentials saved for: \${data.savedUsername}\`
+        : "⚠️ Save your login below, then click Refresh Live Menu.";
+      if (data.savedUsername) {
+        document.getElementById("siteUser").value = data.savedUsername;
+      }
+      document.getElementById("webhookUrl").value = data.webhookUrl || "";
+
+      if (!document.getElementById("scheduleDate").value) {
+        const defDate = defaultNextWeekday();
+        document.getElementById("scheduleDate").value = defDate;
+        document.getElementById("meetingDate").value = defDate;
+      }
+    }
+
+    function renderOrders(orders) {
+      const el = document.getElementById("ordersList");
+      if (!orders.length) {
+        el.innerHTML = '<p class="muted">No scheduled orders yet.</p>';
+        return;
+      }
+
+      el.innerHTML = orders.map(o => {
+        const itemsHtml = o.items.map(i => {
+          const opts = [];
+          if (i.type === "broodje") opts.push(\`\${i.bread}, club: \${i.club}\`);
+          if (i.type === "burger" && i.saus) opts.push(\`saus: \${i.saus}\`);
+          if (i.type === "meeting") opts.push(\`\${i.meetingDate} \${i.meetingTime}\`);
+          if (i.extra) opts.push(\`extra: \${i.extra}\`);
+          if (i.niet) opts.push(\`niet: \${i.niet}\`);
+          if (i.reference) opts.push(\`ref: \${i.reference}\`);
+          return \`<li><strong>\${escapeHtml(i.qty)}x \${escapeHtml(i.name)}</strong> <span class="muted">[\${escapeHtml(i.category)}] \${escapeHtml(opts.join(" | "))}</span></li>\`;
+        }).join("");
+
+        const statusClass = ["pending", "completed", "failed"].includes(o.status) ? o.status : "pending";
+        const btnLabel = o.status === "pending" ? "Revoke" : "Remove";
+        const btnClass = o.status === "pending" ? "danger sm" : "secondary sm";
+        return \`<div class="item-row">
+          <div class="row">
+            <div>
+              <strong>\${escapeHtml(o.targetDate)} at \${escapeHtml(o.targetTime)}</strong>
+              <span class="pill \${statusClass}">\${escapeHtml(o.status)}</span>
+            </div>
+            <button class="\${btnClass}" data-order-id="\${escapeHtml(o.id)}" onclick="revokeOrder(this.dataset.orderId)">\${btnLabel}</button>
+          </div>
+          <ul style="margin:6px 0 0; padding-left:18px;">\${itemsHtml}</ul>
+          \${o.resultMessage ? \`<p class="muted">\${escapeHtml(o.resultMessage)}</p>\` : ""}
+        </div>\`;
+      }).join("");
+    }
+
+    function populateCategories(categories) {
+      const sel = document.getElementById("categorySelect");
+      sel.innerHTML = '<option value="ALL">All Sections</option>' +
+        categories.map(c => \`<option value="\${escapeHtml(c)}">\${escapeHtml(c)}</option>\`).join("");
+      filterMenu();
+    }
+
+    function filterMenu() {
+      const cat = document.getElementById("categorySelect").value;
+      const q = document.getElementById("searchInput").value.toLowerCase();
+      const filtered = allItems.filter(i =>
+        (cat === "ALL" || i.category === cat) &&
+        (i.name.toLowerCase().includes(q) || i.ingredients.toLowerCase().includes(q))
+      );
+
+      const sel = document.getElementById("productSelect");
+      if (!filtered.length) {
+        sel.innerHTML = '<option value="">No matching items</option>';
+        onProductChange();
+        return;
+      }
+      sel.innerHTML = filtered
+        .map(i => \`<option value="\${escapeHtml(i.id)}">[\${escapeHtml(i.category)}] \${escapeHtml(i.name)} (\${escapeHtml(i.price)})</option>\`)
+        .join("");
+      onProductChange();
+    }
+
+    function onProductChange() {
+      const id = document.getElementById("productSelect").value;
+      const item = allItems.find(i => i.id === id);
+      document.getElementById("ingredientsText").textContent = item?.ingredients || "";
+
+      const type = item?.type || "standard";
+      document.getElementById("optBroodje").classList.toggle("hidden", type !== "broodje");
+      document.getElementById("optBurger").classList.toggle("hidden", type !== "burger");
+      document.getElementById("optMeeting").classList.toggle("hidden", type !== "meeting");
+      document.getElementById("nietWrap").classList.toggle("hidden", type === "meeting");
+      document.getElementById("qtyLabel").textContent = type === "meeting" ? "Number of Persons" : "Quantity";
+    }
+
+    function addToDraft() {
+      const id = document.getElementById("productSelect").value;
+      const item = allItems.find(i => i.id === id);
+      if (!item) return alert("Select a product first.");
+
+      draftItems.push({
+        productId: item.id,
+        name: item.name,
+        category: item.category,
+        type: item.type,
+        qty: parseInt(document.getElementById("qtyInput").value || "1", 10),
+        bread: document.getElementById("breadSelect").value,
+        club: document.getElementById("clubSelect").value,
+        saus: document.getElementById("sausInput").value.trim(),
+        meetingDate: document.getElementById("meetingDate").value,
+        meetingTime: document.getElementById("meetingTime").value,
+        extra: document.getElementById("extraInput").value.trim(),
+        niet: document.getElementById("nietInput").value.trim(),
+        reference: document.getElementById("refInput").value.trim(),
+      });
+
+      document.getElementById("extraInput").value = "";
+      document.getElementById("nietInput").value = "";
+      document.getElementById("sausInput").value = "";
+      document.getElementById("qtyInput").value = "1";
+      renderDraft();
+    }
+
+    function removeFromDraft(idx) {
+      draftItems.splice(idx, 1);
+      renderDraft();
+    }
+
+    function renderDraft() {
+      const sec = document.getElementById("draftSection");
+      const list = document.getElementById("draftList");
+      sec.classList.toggle("hidden", draftItems.length === 0);
+
+      list.innerHTML = draftItems.map((i, idx) => \`
+        <div class="item-row row">
+          <div>
+            <strong>\${escapeHtml(i.qty)}x \${escapeHtml(i.name)}</strong> <span class="muted">[\${escapeHtml(i.category)}]</span>
+            <div class="muted">
+              \${i.type === "broodje" ? escapeHtml(\`\${i.bread}, club: \${i.club}\`) : ""}
+              \${i.type === "burger" && i.saus ? escapeHtml(\`saus: \${i.saus}\`) : ""}
+              \${i.type === "meeting" ? escapeHtml(\`\${i.meetingDate} \${i.meetingTime}\`) : ""}
+              \${i.extra ? escapeHtml(\` | extra: \${i.extra}\`) : ""}
+              \${i.niet ? escapeHtml(\` | niet: \${i.niet}\`) : ""}
+              \${i.reference ? escapeHtml(\` | ref: \${i.reference}\`) : ""}
+            </div>
+          </div>
+          <button type="button" class="secondary sm" onclick="removeFromDraft(\${idx})">✕</button>
+        </div>
+      \`).join("");
+    }
+
+    async function submitScheduledOrder() {
+      if (!draftItems.length) return;
+      const res = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetDate: document.getElementById("scheduleDate").value,
+          targetTime: document.getElementById("scheduleTime").value,
+          items: draftItems,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) return alert("Error: " + data.error);
+      draftItems = [];
+      renderDraft();
+      loadState();
+    }
+
+    async function revokeOrder(id) {
+      const res = await fetch(\`/api/orders/\${encodeURIComponent(id)}\`, { method: "DELETE" });
+      if (!res.ok) {
+        return alert(\`❌ Failed to update order (HTTP \${res.status})\`);
+      }
+      loadState();
+    }
+
+    async function refreshMenu() {
+      document.getElementById("menuMeta").textContent = "Logging in and fetching live menu...";
+      const res = await fetch("/api/menu/refresh", { method: "POST" });
+      const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (!res.ok || !data.ok) {
+        document.getElementById("menuMeta").textContent = "Error: " + data.error;
+        return alert("Failed to load menu: " + data.error);
+      }
+      allItems = data.menu.items;
+      populateCategories(data.menu.categories);
+      document.getElementById("menuMeta").textContent =
+        \`\${allItems.length} items loaded (\${new Date(data.menu.updatedAt).toLocaleString()})\`;
+    }
+
+    async function saveSettings() {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: document.getElementById("siteUser").value,
+          password: document.getElementById("sitePass").value,
+          webhookUrl: document.getElementById("webhookUrl").value,
+        }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (!res.ok || !data.ok) {
+        return alert("❌ Failed to save settings: " + (data.error || \`HTTP \${res.status}\`));
+      }
+      document.getElementById("sitePass").value = "";
+      alert("✅ Settings saved!");
+      loadState();
+    }
+
+    async function testWebhook() {
+      const res = await fetch("/api/webhook/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          webhookUrl: document.getElementById("webhookUrl").value,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        alert("✅ Test message sent! Check your Teams / Discord / Slack.");
+      } else {
+        alert("❌ Webhook test failed: " + data.error);
+      }
+    }
+
+    loadState();
+  </script>
+</body>
+</html>`;
+}

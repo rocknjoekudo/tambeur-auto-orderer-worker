@@ -1,0 +1,12 @@
+name = "tambeur-auto-orderer"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+# Runs every 5 minutes between 06:00 and 11:55 UTC, Monday-Friday.
+# The Worker checks Europe/Brussels local time (handles DST automatically).
+[triggers]
+crons = ["*/5 6-11 * * 1-5"]
+
+[[kv_namespaces]]
+binding = "ORDERS_KV"
+# Automatically provisioned by the "Deploy to Cloudflare" button and Wrangler v4 (`npm run deploy`).

@@ -1,0 +1,26 @@
+{
+  "name": "tambeur-auto-orderer",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Cloudflare Worker with Web UI to schedule fresh sandwich orders on tambeurservice.be",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rocknjoekudo/tambeur-auto-orderer-worker.git"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "setup-access": "node scripts/setup-access.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ORDERS_KV": {
+        "description": "Stores encrypted credentials, cached live menu, and scheduled orders."
+      }
+    }
+  }
+}
