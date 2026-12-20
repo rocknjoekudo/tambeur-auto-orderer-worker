@@ -189,6 +189,9 @@ export default {
 // 3. TAMBEURSERVICE.BE AUTOMATION
 // ===========================================================================
 const BASE_URL = "https://www.tambeurservice.be";
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const NOT_LOGGED_IN_MARKER = "om deze pagina te bezoeken moet je aangemeld zijn";
 
 async function loginAndGetCookies(creds) {
   const cookies = new Map();
@@ -202,7 +205,7 @@ async function loginAndGetCookies(creds) {
   };
 
   const initRes = await fetch(`${BASE_URL}/index.php`, {
-    headers: { "User-Agent": "Mozilla/5.0" },
+    headers: { "User-Agent": USER_AGENT },
   });
   saveCookies(initRes);
 
@@ -215,7 +218,9 @@ async function loginAndGetCookies(creds) {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": "Mozilla/5.0",
+      "User-Agent": USER_AGENT,
+      Origin: BASE_URL,
+      Referer: `${BASE_URL}/index.php`,
       ...(cookies.size ? { Cookie: cookieStr() } : {}),
     },
     body: new URLSearchParams({
@@ -229,18 +234,6 @@ async function loginAndGetCookies(creds) {
 
   if (loginRes.status >= 400) {
     throw new Error(`Login request failed (HTTP ${loginRes.status}).`);
-  }
-
-  const location = loginRes.headers.get("location") || "";
-  if (loginRes.status >= 300 && loginRes.status < 400) {
-    if (location.toLowerCase().includes("index.php")) {
-      throw new Error("Login failed — check your tambeurservice.be username and password.");
-    }
-  } else {
-    const loginHtml = await loginRes.text();
-    if (/name=["']wachtwoord["']/i.test(loginHtml)) {
-      throw new Error("Login failed — check your tambeurservice.be username and password.");
-    }
   }
 
   if (cookies.size === 0) {
@@ -260,7 +253,7 @@ function getSectionType(category) {
 async function fetchLiveMenu(creds) {
   const cookieHeader = await loginAndGetCookies(creds);
   const res = await fetch(`${BASE_URL}/stap1.php`, {
-    headers: { Cookie: cookieHeader, "User-Agent": "Mozilla/5.0" },
+    headers: { Cookie: cookieHeader, "User-Agent": USER_AGENT },
   });
   if (!res.ok) throw new Error(`Could not fetch stap1.php (HTTP ${res.status})`);
 
@@ -315,7 +308,11 @@ async function fetchLiveMenu(creds) {
       },
     });
 
-  await rewriter.transform(res).text();
+  const stap1Html = await rewriter.transform(res).text();
+
+  if (stap1Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
+    throw new Error("Login failed — check your tambeurservice.be username and password.");
+  }
 
   const cleaned = items
     .map((s) => ({
@@ -364,14 +361,13 @@ async function placeOrder(order, creds) {
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Cookie: cookieHeader,
-      "User-Agent": "Mozilla/5.0",
+      "User-Agent": USER_AGENT,
+      Origin: BASE_URL,
+      Referer: `${BASE_URL}/stap1.php`,
     },
     body: stap1Body,
   });
   if (!stap2Res.ok) throw new Error(`stap2.php failed (HTTP ${stap2Res.status})`);
-  if ((stap2Res.url || "").toLowerCase().includes("index.php")) {
-    throw new Error("Login session rejected before stap2.php — check your credentials.");
-  }
 
   // 2. Collect all hidden fields from stap2.php
   const stap3Body = new URLSearchParams();
@@ -383,8 +379,8 @@ async function placeOrder(order, creds) {
     },
   });
   const stap2Html = await rewriter.transform(stap2Res).text();
-  if (/name=["']wachtwoord["']/i.test(stap2Html)) {
-    throw new Error("Login session expired or rejected at stap2.php.");
+  if (stap2Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
+    throw new Error("Login failed — check your tambeurservice.be username and password.");
   }
   if (!stap2Html.toLowerCase().includes("stap3.php")) {
     throw new Error("Order step 2 did not load (ordering cutoff may have passed or items unavailable).");
@@ -432,15 +428,17 @@ async function placeOrder(order, creds) {
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Cookie: cookieHeader,
-      "User-Agent": "Mozilla/5.0",
+      "User-Agent": USER_AGENT,
+      Origin: BASE_URL,
+      Referer: `${BASE_URL}/stap2.php`,
     },
     body: stap3Body,
   });
   if (!stap3Res.ok) throw new Error(`stap3.php failed (HTTP ${stap3Res.status})`);
   const stap3Url = (stap3Res.url || "").toLowerCase();
   const stap3Html = await stap3Res.text();
-  if (stap3Url.includes("index.php") || /name=["']wachtwoord["']/i.test(stap3Html)) {
-    throw new Error("Order failed: redirected to login page at stap3.php.");
+  if (stap3Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
+    throw new Error("Order failed: session was not logged in at stap3.php.");
   }
   if (stap3Url.includes("stap1.php") || stap3Url.includes("stap2.php")) {
     throw new Error("Order was not confirmed (redirected back to an earlier step; check ordering cutoff or required fields).");
