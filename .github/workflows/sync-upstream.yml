@@ -1,0 +1,56 @@
+name: Sync from Upstream
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly check every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Never run on the upstream repository itself
+    if: github.repository != 'rocknjoekudo/tambeur-auto-orderer-worker'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream changes
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_URL="https://github.com/rocknjoekudo/tambeur-auto-orderer-worker.git"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream."
+            exit 0
+          fi
+
+          if git diff --quiet HEAD upstream/main -- . ':!.github/workflows'; then
+            echo "No non-workflow changes from upstream."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # --allow-unrelated-histories handles standalone clones created by the Deploy to Cloudflare button
+          git merge upstream/main --allow-unrelated-histories -X theirs --no-commit --no-ff
+
+          # Keep existing .github/workflows untouched because GITHUB_TOKEN cannot modify workflow files
+          git rm -rf --ignore-unmatch .github/workflows >/dev/null
+          git checkout HEAD -- .github/workflows
+
+          UPSTREAM_SHA="$(git rev-parse --short upstream/main)"
+          git commit -m "chore: sync from upstream (${UPSTREAM_SHA})"
+          git push origin HEAD

@@ -78,3 +78,29 @@ npm run setup-access
 2. Under **Credentials & Alerts**, enter your `tambeurservice.be` username/password (and optional Microsoft Teams Workflow webhook URL) and click **Save Settings**.
 3. Click **🔔 Test Webhook** to verify alerts.
 4. Click **↻ Refresh Live Menu** to load the live menu, build your order, and schedule it.
+
+---
+
+## Updating to the Latest Version
+
+Your `ENCRYPTION_KEY` secret and `ORDERS_KV` data (credentials, cached menu, and scheduled orders) live in Cloudflare, so pulling upstream code updates will not erase them.
+
+### Automatic / 1-Click Update (GitHub Actions)
+Repositories created via the **Deploy to Cloudflare** button automatically include the **Sync from Upstream** workflow:
+- **Automatic:** Runs every Monday at 06:00 UTC and pushes upstream updates to `main`, which triggers Cloudflare Workers Builds to redeploy automatically.
+- **Manual (any time):** Open your repo on GitHub → **Actions → Sync from Upstream → Run workflow**.
+
+> **Note:** On newly cloned repositories, GitHub may require you to click **"I understand my workflows, go ahead and enable them"** once on the **Actions** tab before scheduled runs activate.
+
+### Manual Update (Git CLI)
+```bash
+# One-time setup
+git remote add upstream https://github.com/rocknjoekudo/tambeur-auto-orderer-worker.git
+
+# Pull upstream updates (--allow-unrelated-histories is only needed on the first merge for Deploy-button repos)
+git fetch upstream
+git merge upstream/main --allow-unrelated-histories
+
+# Push to trigger Cloudflare Workers Builds (or run `npm run deploy` if using Wrangler CLI)
+git push origin main
+```
