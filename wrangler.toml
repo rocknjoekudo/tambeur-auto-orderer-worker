@@ -13,3 +13,6 @@ crons = ["*/5 6-11 * * 1-5"]
 [[kv_namespaces]]
 binding = "ORDERS_KV"
 # Automatically provisioned by the "Deploy to Cloudflare" button and Wrangler v4 (`npm run deploy`).
+
+[secrets]
+required = ["ENCRYPTION_KEY"]

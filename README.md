@@ -17,12 +17,10 @@ Schedule fresh sandwich orders on `tambeurservice.be` at your chosen time on wee
 
 Clicking the button automatically:
 1. Clones the repo into your GitHub account.
-2. Provisions the `ORDERS_KV` namespace.
-3. Configures the weekday Cron Trigger (`*/5 6-11 * * 1-5`).
-4. Deploys the Worker.
-
-After deployment, add one secret in **Workers & Pages → your Worker → Settings → Variables and Secrets**:
-- `ENCRYPTION_KEY` (Type: **Secret**) — any long random passphrase.
+2. Prompts you to set the required `ENCRYPTION_KEY` secret (any long random passphrase).
+3. Provisions the `ORDERS_KV` namespace.
+4. Configures the weekday Cron Trigger (`*/5 6-11 * * 1-5`).
+5. Deploys the Worker.
 
 ---
 
@@ -32,12 +30,17 @@ After deployment, add one secret in **Workers & Pages → your Worker → Settin
 npm install
 npx wrangler login
 
-# 1. Deploy Worker + Cron Trigger (Wrangler v4 automatically provisions ORDERS_KV)
-npm run deploy
+# 1. Copy .dev.vars.example to .dev.vars and set a strong ENCRYPTION_KEY
+cp .dev.vars.example .dev.vars
 
-# 2. Set your encryption master key
-npx wrangler secret put ENCRYPTION_KEY
+# 2. First deploy (uploads ENCRYPTION_KEY, provisions ORDERS_KV, and configures the Cron Trigger)
+npx wrangler deploy --secrets-file .dev.vars
+
+# Subsequent deploys (once ENCRYPTION_KEY is already set on Cloudflare)
+npm run deploy
 ```
+
+*(You can also rotate `ENCRYPTION_KEY` later at any time with `npx wrangler secret put ENCRYPTION_KEY`.)*
 
 ### Local Development
 
