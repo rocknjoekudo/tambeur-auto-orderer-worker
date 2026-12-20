@@ -1,6 +1,9 @@
-name = "tambeur-auto-orderer"
+name = "tambeur-auto-orderer-worker"
 main = "src/worker.js"
 compatibility_date = "2026-01-01"
+workers_dev = true
+# Keep preview URLs disabled so version-specific *.workers.dev URLs cannot bypass Cloudflare Access.
+preview_urls = false
 
 # Runs every 5 minutes between 06:00 and 11:55 UTC, Monday-Friday.
 # The Worker checks Europe/Brussels local time (handles DST automatically).

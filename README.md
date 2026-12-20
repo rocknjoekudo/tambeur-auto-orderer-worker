@@ -59,7 +59,7 @@ Create a Cloudflare API Token with **Account → Access: Apps and Policies → E
 ```bash
 CF_ACCOUNT_ID=your_account_id \
 CF_API_TOKEN=your_api_token \
-WORKER_DOMAIN=tambeur-auto-orderer.yourname.workers.dev \
+WORKER_DOMAIN=tambeur-auto-orderer-worker.yourname.workers.dev \
 ALLOWED_EMAIL=you@company.com \
 npm run setup-access
 ```

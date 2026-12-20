@@ -1,5 +1,5 @@
 {
-  "name": "tambeur-auto-orderer",
+  "name": "tambeur-auto-orderer-worker",
   "version": "1.0.0",
   "private": true,
   "license": "MIT",

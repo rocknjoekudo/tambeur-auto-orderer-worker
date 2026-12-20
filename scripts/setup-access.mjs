@@ -4,7 +4,7 @@
  * Usage:
  *   CF_ACCOUNT_ID=xxx \
  *   CF_API_TOKEN=xxx \
- *   WORKER_DOMAIN=tambeur-auto-orderer.yourname.workers.dev \
+ *   WORKER_DOMAIN=tambeur-auto-orderer-worker.yourname.workers.dev \
  *   ALLOWED_EMAIL=you@company.com \
  *   node scripts/setup-access.mjs
  *
