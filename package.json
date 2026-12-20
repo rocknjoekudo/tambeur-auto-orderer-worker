@@ -20,6 +20,9 @@
     "bindings": {
       "ORDERS_KV": {
         "description": "Stores encrypted credentials, cached live menu, and scheduled orders."
+      },
+      "ENCRYPTION_KEY": {
+        "description": "Long random passphrase used to AES-GCM encrypt your tambeurservice.be credentials stored in KV."
       }
     }
   }
