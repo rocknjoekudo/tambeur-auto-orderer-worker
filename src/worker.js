@@ -214,6 +214,18 @@ const BASE_URL = "https://www.tambeurservice.be";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const NOT_LOGGED_IN_MARKER = "om deze pagina te bezoeken moet je aangemeld zijn";
+const ORDERING_CLOSED_ERROR =
+  "Ordering is currently closed on tambeurservice.be (11:25–13:00 Brussels time). You can place orders or refresh the live menu again from 13:00.";
+
+function isOrderingWindowClosed(res, html = "") {
+  const finalUrl = (res?.url || "").toLowerCase();
+  const body = (html || "").toLowerCase();
+  return (
+    finalUrl.includes("late.php") ||
+    /<h1[^>]*>\s*te laat!\s*<\/h1>/i.test(body) ||
+    /(?:url\s*=|location(?:\.href)?\s*=)\s*["']?[^"'>]*late\.php/i.test(body)
+  );
+}
 
 const HTML_ENTITIES = {
   euro: "€",
@@ -410,6 +422,10 @@ async function fetchLiveMenu(creds) {
     throw new Error("Login failed — check your tambeurservice.be username and password.");
   }
 
+  if (isOrderingWindowClosed(res, stap1Html)) {
+    throw new Error(ORDERING_CLOSED_ERROR);
+  }
+
   const cleaned = items
     .map((s) => ({
       id: s.id.trim(),
@@ -478,6 +494,9 @@ async function placeOrder(order, creds) {
   if (stap2Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
     throw new Error("Login failed — check your tambeurservice.be username and password.");
   }
+  if (isOrderingWindowClosed(stap2Res, stap2Html)) {
+    throw new Error(ORDERING_CLOSED_ERROR);
+  }
   if (!stap2Html.toLowerCase().includes("stap3.php")) {
     throw new Error("Order step 2 did not load (ordering cutoff may have passed or items unavailable).");
   }
@@ -535,6 +554,9 @@ async function placeOrder(order, creds) {
   const stap3Html = await stap3Res.text();
   if (stap3Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
     throw new Error("Order failed: session was not logged in at stap3.php.");
+  }
+  if (isOrderingWindowClosed(stap3Res, stap3Html)) {
+    throw new Error(ORDERING_CLOSED_ERROR);
   }
   if (stap3Url.includes("stap1.php") || stap3Url.includes("stap2.php")) {
     throw new Error("Order was not confirmed (redirected back to an earlier step; check ordering cutoff or required fields).");
