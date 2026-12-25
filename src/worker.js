@@ -13,10 +13,11 @@ export default {
 
     // Get full dashboard state
     if (request.method === "GET" && url.pathname === "/api/state") {
-      const [orders, config, menu] = await Promise.all([
+      const [orders, config, menu, siteStatus] = await Promise.all([
         env.ORDERS_KV.get("scheduled_orders", { type: "json" }),
         env.ORDERS_KV.get("site_config", { type: "json" }),
         env.ORDERS_KV.get("cached_menu", { type: "json" }),
+        env.ORDERS_KV.get("site_status", { type: "json" }),
       ]);
 
       let savedUsername = "";
@@ -46,6 +47,7 @@ export default {
         hasWebhook,
         maskedWebhookUrl: maskWebhookUrl(savedWebhookUrl),
         menu: normalizeMenu(menu),
+        siteStatus: siteStatus || null,
       });
     }
 
@@ -99,15 +101,36 @@ export default {
       }
     }
 
+    // Check Tambeur Service live status & vacation announcements
+    if (request.method === "POST" && url.pathname === "/api/status/check") {
+      try {
+        const creds = await getDecryptedCreds(env);
+        const siteStatus = await checkSiteStatus(creds);
+        await env.ORDERS_KV.put("site_status", JSON.stringify(siteStatus));
+        return Response.json({ ok: true, siteStatus });
+      } catch (err) {
+        return Response.json({ ok: false, error: err.message }, { status: 500 });
+      }
+    }
+
     // Scrape live menu from tambeurservice.be
     if (request.method === "POST" && url.pathname === "/api/menu/refresh") {
       try {
         const creds = await getDecryptedCreds(env);
-        const menu = await fetchLiveMenu(creds);
-        await env.ORDERS_KV.put("cached_menu", JSON.stringify(menu));
-        return Response.json({ ok: true, menu });
+        const { menu, siteStatus } = await fetchLiveMenu(creds);
+        await Promise.all([
+          env.ORDERS_KV.put("cached_menu", JSON.stringify(menu)),
+          env.ORDERS_KV.put("site_status", JSON.stringify(siteStatus)),
+        ]);
+        return Response.json({ ok: true, menu, siteStatus });
       } catch (err) {
-        return Response.json({ ok: false, error: err.message }, { status: 500 });
+        if (err.siteStatus) {
+          await env.ORDERS_KV.put("site_status", JSON.stringify(err.siteStatus));
+        }
+        return Response.json(
+          { ok: false, error: err.message, siteStatus: err.siteStatus || null },
+          { status: err.httpStatus || 500 }
+        );
       }
     }
 
@@ -155,26 +178,36 @@ export default {
   // 2. CRON TRIGGER (Schedule: */5 6-11 * * 1-5)
   // =========================================================================
   async scheduled(event, env, ctx) {
-    const orders = (await env.ORDERS_KV.get("scheduled_orders", { type: "json" })) || [];
-    if (!orders.length) return;
+    const [ordersRaw, existingStatus, config] = await Promise.all([
+      env.ORDERS_KV.get("scheduled_orders", { type: "json" }),
+      env.ORDERS_KV.get("site_status", { type: "json" }),
+      env.ORDERS_KV.get("site_config", { type: "json" }),
+    ]);
+    const orders = ordersRaw || [];
 
     const now = new Date();
-    const todayBrussels = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Europe/Brussels",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(now); // YYYY-MM-DD
+    const { dateStr: todayBrussels, timeStr: timeBrussels } = getBrusselsDateParts(now);
 
-    const timeBrussels = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Europe/Brussels",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(now); // HH:MM
+    let creds = null;
+
+    // Automatically refresh Tambeur Service status & vacation notices once per weekday morning
+    if (
+      config?.encryptedCreds &&
+      timeBrussels < "11:20" &&
+      existingStatus?.checkedDateBrussels !== todayBrussels
+    ) {
+      try {
+        creds = await decryptJson(config.encryptedCreds, env.ENCRYPTION_KEY);
+        const siteStatus = await checkSiteStatus(creds);
+        await env.ORDERS_KV.put("site_status", JSON.stringify(siteStatus));
+      } catch {
+        // Non-fatal: don't block scheduled orders if status pre-check fails
+      }
+    }
+
+    if (!orders.length) return;
 
     let changed = false;
-    let creds = null;
 
     for (const order of orders) {
       if (order.status !== "pending") continue;
@@ -191,6 +224,9 @@ export default {
         order.resultMessage = `✅ Ordered (${summary}) at ${timeBrussels} Brussels time.`;
         await notify(env, order.resultMessage);
       } catch (err) {
+        if (err.siteStatus) {
+          await env.ORDERS_KV.put("site_status", JSON.stringify(err.siteStatus));
+        }
         order.status = "failed";
         order.triggeredAt = new Date().toISOString();
         order.resultMessage = `❌ Failed at ${timeBrussels}: ${err.message}`;
@@ -217,6 +253,23 @@ const NOT_LOGGED_IN_MARKER = "om deze pagina te bezoeken moet je aangemeld zijn"
 const ORDERING_CLOSED_ERROR =
   "Ordering is currently closed on tambeurservice.be (11:25–13:00 Brussels time). You can place orders or refresh the live menu again from 13:00.";
 
+function getBrusselsDateParts(now = new Date()) {
+  const dateStr = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Brussels",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now); // YYYY-MM-DD
+  const timeStr = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Brussels",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(now); // HH:MM
+  const [year, month, day] = dateStr.split("-").map(Number);
+  return { dateStr, timeStr, year, month, day };
+}
+
 function isOrderingWindowClosed(res, html = "") {
   const finalUrl = (res?.url || "").toLowerCase();
   const body = (html || "").toLowerCase();
@@ -225,6 +278,206 @@ function isOrderingWindowClosed(res, html = "") {
     /<h1[^>]*>\s*te laat!\s*<\/h1>/i.test(body) ||
     /(?:url\s*=|location(?:\.href)?\s*=)\s*["']?[^"'>]*late\.php/i.test(body)
   );
+}
+
+function isShopClosed(res, html = "") {
+  const finalUrl = (res?.url || "").toLowerCase();
+  const body = (html || "").toLowerCase();
+  return (
+    finalUrl.includes("closed.php") ||
+    /<h1[^>]*>\s*we zijn gesloten\s*<\/h1>/i.test(body) ||
+    /(?:url\s*=|location(?:\.href)?\s*=)\s*["']?[^"'>]*closed\.php/i.test(body)
+  );
+}
+
+function stripHtmlTags(html) {
+  return cleanHtmlText(
+    String(html ?? "")
+      .replace(/<(?:br|\/p|\/div|\/li)\s*\/?>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+  );
+}
+
+function extractAnnouncement(html = "") {
+  const match = String(html).match(
+    /<div[^>]*class=["'][^"']*alert-warning[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+  );
+  return match ? stripHtmlTags(match[1]) : "";
+}
+
+function extractClosedMessage(html = "") {
+  const match = String(html).match(/<section[^>]*>([\s\S]*?)<\/section>/i);
+  if (!match) return "";
+  const text = stripHtmlTags(match[1]);
+  if (!text || text.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) return "";
+  return text;
+}
+
+const MONTH_NAME_MAP = {
+  januari: 1, jan: 1, january: 1,
+  februari: 2, feb: 2, february: 2,
+  maart: 3, mrt: 3, march: 3, mar: 3,
+  april: 4, apr: 4,
+  mei: 5, may: 5,
+  juni: 6, jun: 6, june: 6,
+  juli: 7, jul: 7, july: 7,
+  augustus: 8, aug: 8, august: 8,
+  september: 9, sept: 9, sep: 9,
+  oktober: 10, okt: 10, october: 10, oct: 10,
+  november: 11, nov: 11,
+  december: 12, dec: 12,
+};
+
+function formatIsoDate(year, month, day) {
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function resolveDateRange(startDay, startMonth, startYearRaw, endDay, endMonth, endYearRaw, now) {
+  const { year: curYear, month: curMonth } = getBrusselsDateParts(now);
+  let startYear = startYearRaw ? Number(startYearRaw) : null;
+  let endYear = endYearRaw ? Number(endYearRaw) : null;
+
+  if (startYear && !endYear) {
+    endYear = endMonth < startMonth ? startYear + 1 : startYear;
+  } else if (!startYear && endYear) {
+    startYear = endMonth < startMonth ? endYear - 1 : endYear;
+  } else if (!startYear && !endYear) {
+    if (endMonth < startMonth) {
+      // Cross-year range (e.g. Dec 24 -> Jan 3)
+      if (curMonth <= endMonth) {
+        startYear = curYear - 1;
+        endYear = curYear;
+      } else {
+        startYear = curYear;
+        endYear = curYear + 1;
+      }
+    } else {
+      startYear = startMonth + 2 < curMonth ? curYear + 1 : curYear;
+      endYear = startYear;
+    }
+  }
+
+  const start = formatIsoDate(startYear, startMonth, startDay);
+  const end = formatIsoDate(endYear, endMonth, endDay);
+  if (!start || !end || end < start) return null;
+  return { start, end };
+}
+
+function parseVacationRange(text, now = new Date()) {
+  if (!text || !/\b(gesloten|verlof|vakantie|closed|holiday)\b/i.test(text)) {
+    return null;
+  }
+
+  const normalized = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const monthNames = Object.keys(MONTH_NAME_MAP).join("|");
+  const weekday =
+    "(?:(?:maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|monday|tuesday|wednesday|thursday|friday|saturday|sunday),?\\s+)?";
+  const sep = "(?:tot\\s+en\\s+met|t\\.?e\\.?m\\.?|t\\/m|tot|till|until|to|-|–|—)";
+
+  // Pattern 1: "24 december (2026) tot 3 januari (2027)" or "10 tot 18 augustus"
+  const namedRe = new RegExp(
+    `${weekday}(\\d{1,2})(?:\\s+(${monthNames})(?:\\s+(20\\d{2}))?)?\\s+${sep}\\s+${weekday}(\\d{1,2})\\s+(${monthNames})(?:\\s+(20\\d{2}))?`,
+    "i"
+  );
+  const namedMatch = normalized.match(namedRe);
+  if (namedMatch) {
+    const startDay = Number(namedMatch[1]);
+    const endMonth = MONTH_NAME_MAP[namedMatch[5]];
+    const startMonth = namedMatch[2] ? MONTH_NAME_MAP[namedMatch[2]] : endMonth;
+    const endDay = Number(namedMatch[4]);
+    const range = resolveDateRange(
+      startDay,
+      startMonth,
+      namedMatch[3],
+      endDay,
+      endMonth,
+      namedMatch[6],
+      now
+    );
+    if (range) return range;
+  }
+
+  // Pattern 2: "December 24 (2026) to January 3 (2027)"
+  const engRe = new RegExp(
+    `${weekday}(${monthNames})\\s+(\\d{1,2})(?:,?\\s+(20\\d{2}))?\\s+${sep}\\s+${weekday}(${monthNames})\\s+(\\d{1,2})(?:,?\\s+(20\\d{2}))?`,
+    "i"
+  );
+  const engMatch = normalized.match(engRe);
+  if (engMatch) {
+    const range = resolveDateRange(
+      Number(engMatch[2]),
+      MONTH_NAME_MAP[engMatch[1]],
+      engMatch[3],
+      Number(engMatch[5]),
+      MONTH_NAME_MAP[engMatch[4]],
+      engMatch[6],
+      now
+    );
+    if (range) return range;
+  }
+
+  // Pattern 3: "24/12(/2026) tot 03/01(/2027)" or "24-12 - 03-01"
+  const numRe = new RegExp(
+    `(\\d{1,2})[\\/.\\-](\\d{1,2})(?:[\\/.\\-](20\\d{2}))?\\s+${sep}\\s+(\\d{1,2})[\\/.\\-](\\d{1,2})(?:[\\/.\\-](20\\d{2}))?`,
+    "i"
+  );
+  const numMatch = normalized.match(numRe);
+  if (numMatch) {
+    const range = resolveDateRange(
+      Number(numMatch[1]),
+      Number(numMatch[2]),
+      numMatch[3],
+      Number(numMatch[4]),
+      Number(numMatch[5]),
+      numMatch[6],
+      now
+    );
+    if (range) return range;
+  }
+
+  return null;
+}
+
+function buildSiteStatus(state, html = "", now = new Date()) {
+  const announcement = extractAnnouncement(html);
+  const closedMessage = state === "vacation_closed" ? extractClosedMessage(html) : "";
+  const combined = [announcement, closedMessage].filter(Boolean).join(" — ");
+  return {
+    state, // "open" | "closed_window" | "vacation_closed"
+    announcement,
+    closedMessage,
+    vacationRange: parseVacationRange(combined, now),
+    checkedAt: now.toISOString(),
+    checkedDateBrussels: getBrusselsDateParts(now).dateStr,
+  };
+}
+
+function formatClosedError(status) {
+  const detail = status?.announcement || status?.closedMessage;
+  if (detail) {
+    return `Tambeur Service is currently closed / on vacation: ${detail}`;
+  }
+  return "Tambeur Service is currently closed / on vacation (closed.php).";
+}
+
+function createStatusError(message, siteStatus, httpStatus = 503) {
+  const err = new Error(message);
+  err.siteStatus = siteStatus;
+  err.httpStatus = httpStatus;
+  return err;
 }
 
 const HTML_ENTITIES = {
@@ -358,6 +611,26 @@ function getSectionType(category) {
   return "standard"; // Triangles, Sandwino's, Wraps, Warme/Koude schotels, Dessert
 }
 
+async function checkSiteStatus(creds) {
+  const cookieHeader = await loginAndGetCookies(creds);
+  const res = await fetch(`${BASE_URL}/stap1.php`, {
+    headers: { Cookie: cookieHeader, "User-Agent": USER_AGENT },
+  });
+  if (!res.ok) throw new Error(`Could not fetch stap1.php (HTTP ${res.status})`);
+
+  const html = await res.text();
+  if (html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
+    throw new Error("Login failed — check your tambeurservice.be username and password.");
+  }
+  if (isShopClosed(res, html)) {
+    return buildSiteStatus("vacation_closed", html);
+  }
+  if (isOrderingWindowClosed(res, html)) {
+    return buildSiteStatus("closed_window", html);
+  }
+  return buildSiteStatus("open", html);
+}
+
 async function fetchLiveMenu(creds) {
   const cookieHeader = await loginAndGetCookies(creds);
   const res = await fetch(`${BASE_URL}/stap1.php`, {
@@ -422,8 +695,14 @@ async function fetchLiveMenu(creds) {
     throw new Error("Login failed — check your tambeurservice.be username and password.");
   }
 
+  if (isShopClosed(res, stap1Html)) {
+    const siteStatus = buildSiteStatus("vacation_closed", stap1Html);
+    throw createStatusError(formatClosedError(siteStatus), siteStatus, 503);
+  }
+
   if (isOrderingWindowClosed(res, stap1Html)) {
-    throw new Error(ORDERING_CLOSED_ERROR);
+    const siteStatus = buildSiteStatus("closed_window", stap1Html);
+    throw createStatusError(ORDERING_CLOSED_ERROR, siteStatus, 503);
   }
 
   const cleaned = items
@@ -442,7 +721,11 @@ async function fetchLiveMenu(creds) {
   }
 
   const categories = [...new Set(cleaned.map((i) => i.category))];
-  return { items: cleaned, categories, updatedAt: new Date().toISOString() };
+  const siteStatus = buildSiteStatus("open", stap1Html);
+  return {
+    menu: { items: cleaned, categories, updatedAt: new Date().toISOString() },
+    siteStatus,
+  };
 }
 
 async function placeOrder(order, creds) {
@@ -494,8 +777,13 @@ async function placeOrder(order, creds) {
   if (stap2Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
     throw new Error("Login failed — check your tambeurservice.be username and password.");
   }
+  if (isShopClosed(stap2Res, stap2Html)) {
+    const siteStatus = buildSiteStatus("vacation_closed", stap2Html);
+    throw createStatusError(formatClosedError(siteStatus), siteStatus, 503);
+  }
   if (isOrderingWindowClosed(stap2Res, stap2Html)) {
-    throw new Error(ORDERING_CLOSED_ERROR);
+    const siteStatus = buildSiteStatus("closed_window", stap2Html);
+    throw createStatusError(ORDERING_CLOSED_ERROR, siteStatus, 503);
   }
   if (!stap2Html.toLowerCase().includes("stap3.php")) {
     throw new Error("Order step 2 did not load (ordering cutoff may have passed or items unavailable).");
@@ -555,8 +843,13 @@ async function placeOrder(order, creds) {
   if (stap3Html.toLowerCase().includes(NOT_LOGGED_IN_MARKER)) {
     throw new Error("Order failed: session was not logged in at stap3.php.");
   }
+  if (isShopClosed(stap3Res, stap3Html)) {
+    const siteStatus = buildSiteStatus("vacation_closed", stap3Html);
+    throw createStatusError(formatClosedError(siteStatus), siteStatus, 503);
+  }
   if (isOrderingWindowClosed(stap3Res, stap3Html)) {
-    throw new Error(ORDERING_CLOSED_ERROR);
+    const siteStatus = buildSiteStatus("closed_window", stap3Html);
+    throw createStatusError(ORDERING_CLOSED_ERROR, siteStatus, 503);
   }
   if (stap3Url.includes("stap1.php") || stap3Url.includes("stap2.php")) {
     throw new Error("Order was not confirmed (redirected back to an earlier step; check ordering cutoff or required fields).");
@@ -697,12 +990,28 @@ function renderUI() {
     .pill.pending { background: #fff8c5; color: #9a6700; }
     .pill.completed { background: #dafbe1; color: #1a7f37; }
     .pill.failed { background: #ffebe9; color: #cf222e; }
+    .pill.neutral { background: #eaeef2; color: #57606a; }
+    .notice-box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid #d4a72c; background: #fff8c5; color: #4d2d00; font-size: 0.86rem; line-height: 1.4; }
+    .notice-box.closed { border-color: #ff8182; background: #ffebe9; color: #82071e; }
     .item-row { border: 1px solid #eaeef2; border-radius: 8px; padding: 10px; margin-top: 8px; background: #fafbfc; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <h2>🥪 Tambeur Auto Orderer</h2>
+
+  <!-- SITE STATUS & VACATION BANNER -->
+  <div class="card">
+    <div class="row">
+      <div>
+        <strong style="font-size:0.95rem;">🏪 Tambeur Service Status</strong>
+        <span id="siteStatusPill" class="pill neutral" style="margin-left:6px;">Not checked</span>
+      </div>
+      <button type="button" class="secondary sm" onclick="checkSiteStatusUI()">↻ Check Status</button>
+    </div>
+    <p id="siteStatusMeta" class="muted">Click "Check Status" or "Refresh Live Menu" to check availability.</p>
+    <div id="siteNoticeBox" class="notice-box hidden"></div>
+  </div>
 
   <!-- SCHEDULED ORDERS LIST -->
   <div class="card">
@@ -812,13 +1121,14 @@ function renderUI() {
       <div class="grid2" style="margin-top:8px;">
         <div>
           <label>Trigger Date (Brussels)</label>
-          <input type="date" id="scheduleDate" />
+          <input type="date" id="scheduleDate" onchange="updateVacationWarning()" />
         </div>
         <div>
           <label>Trigger Time (cutoff 11:25)</label>
           <input type="time" id="scheduleTime" value="10:45" max="11:20" />
         </div>
       </div>
+      <p id="vacationWarn" class="muted hidden" style="color:#9a6700; font-weight:600;"></p>
       <button onclick="submitScheduledOrder()">✅ Schedule This Order</button>
     </div>
   </div>
@@ -846,6 +1156,7 @@ function renderUI() {
   <script>
     let allItems = [];
     let draftItems = [];
+    let currentSiteStatus = null;
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -871,6 +1182,7 @@ function renderUI() {
       const data = await res.json();
 
       renderOrders(data.orders || []);
+      renderSiteStatus(data.siteStatus || null);
 
       if (data.menu?.items?.length) {
         allItems = data.menu.items;
@@ -907,6 +1219,76 @@ function renderUI() {
         document.getElementById("scheduleDate").value = defDate;
         document.getElementById("meetingDate").value = defDate;
       }
+      updateVacationWarning();
+    }
+
+    function renderSiteStatus(status) {
+      currentSiteStatus = status;
+      const pill = document.getElementById("siteStatusPill");
+      const meta = document.getElementById("siteStatusMeta");
+      const box = document.getElementById("siteNoticeBox");
+
+      if (!status) {
+        pill.className = "pill neutral";
+        pill.textContent = "Not checked";
+        meta.textContent = 'Click "Check Status" or "Refresh Live Menu" to check availability.';
+        box.classList.add("hidden");
+        updateVacationWarning();
+        return;
+      }
+
+      if (status.state === "open") {
+        pill.className = "pill completed";
+        pill.textContent = "Open";
+      } else if (status.state === "closed_window") {
+        pill.className = "pill pending";
+        pill.textContent = "Daily Cutoff (11:25–13:00)";
+      } else {
+        pill.className = "pill failed";
+        pill.textContent = "Closed / Vacation";
+      }
+
+      const checkedStr = status.checkedAt ? new Date(status.checkedAt).toLocaleString() : "";
+      const rangeStr = status.vacationRange
+        ? \` · Detected closure dates: \${status.vacationRange.start} to \${status.vacationRange.end}\`
+        : "";
+      meta.textContent = \`Last checked: \${checkedStr}\${rangeStr}\`;
+
+      const noticeText = status.announcement || status.closedMessage || "";
+      if (noticeText || status.state === "vacation_closed") {
+        box.className = status.state === "vacation_closed" ? "notice-box closed" : "notice-box";
+        box.textContent = noticeText
+          ? \`📢 \${noticeText}\`
+          : "🏖️ Tambeur Service is currently closed / on vacation.";
+      } else {
+        box.classList.add("hidden");
+      }
+
+      updateVacationWarning();
+    }
+
+    function updateVacationWarning() {
+      const warn = document.getElementById("vacationWarn");
+      const dateVal = document.getElementById("scheduleDate").value;
+      const range = currentSiteStatus?.vacationRange;
+      if (range && dateVal && dateVal >= range.start && dateVal <= range.end) {
+        warn.textContent = \`⚠️ \${dateVal} falls within Tambeur Service's detected closure period (\${range.start} to \${range.end}).\`;
+        warn.classList.remove("hidden");
+      } else {
+        warn.textContent = "";
+        warn.classList.add("hidden");
+      }
+    }
+
+    async function checkSiteStatusUI() {
+      document.getElementById("siteStatusMeta").textContent = "Checking Tambeur Service status...";
+      const res = await fetch("/api/status/check", { method: "POST" });
+      const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (!res.ok || !data.ok) {
+        document.getElementById("siteStatusMeta").textContent = "Error: " + (data.error || \`HTTP \${res.status}\`);
+        return alert("Failed to check status: " + (data.error || \`HTTP \${res.status}\`));
+      }
+      renderSiteStatus(data.siteStatus);
     }
 
     function renderOrders(orders) {
@@ -1043,11 +1425,19 @@ function renderUI() {
 
     async function submitScheduledOrder() {
       if (!draftItems.length) return;
+      const targetDate = document.getElementById("scheduleDate").value;
+      const range = currentSiteStatus?.vacationRange;
+      if (range && targetDate && targetDate >= range.start && targetDate <= range.end) {
+        const ok = confirm(
+          \`\${targetDate} falls within Tambeur Service's detected closure period (\${range.start} to \${range.end}). Schedule anyway?\`
+        );
+        if (!ok) return;
+      }
       const res = await fetch("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          targetDate: document.getElementById("scheduleDate").value,
+          targetDate,
           targetTime: document.getElementById("scheduleTime").value,
           items: draftItems,
         }),
@@ -1071,6 +1461,9 @@ function renderUI() {
       document.getElementById("menuMeta").textContent = "Logging in and fetching live menu...";
       const res = await fetch("/api/menu/refresh", { method: "POST" });
       const data = await res.json().catch(() => ({ ok: false, error: \`HTTP \${res.status}\` }));
+      if (data.siteStatus) {
+        renderSiteStatus(data.siteStatus);
+      }
       if (!res.ok || !data.ok) {
         document.getElementById("menuMeta").textContent = "Error: " + data.error;
         return alert("Failed to load menu: " + data.error);
